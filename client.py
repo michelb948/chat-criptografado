@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import ssl
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,9 +22,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 import protocol
 import crypto_utils
+import tls_config
 
 
-HOST_DEFAULT = "127.0.0.1"
+HOST_DEFAULT = tls_config.DEFAULT_TLS_HOSTNAME
 PORT_DEFAULT = 8765
 SERVER_FINGERPRINT = (
     "74ab69b592cb13dc5f60a5276f2133d91efbb546b5b1381898ac7b7a79a5a4f8"
@@ -45,12 +47,35 @@ class PeerState:
 
 
 
+def _resolve_tls_hostname(host: str, tls_hostname: Optional[str]) -> str:
+    if tls_hostname:
+        return tls_hostname
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return tls_config.DEFAULT_TLS_HOSTNAME
+    return host
+
+
 class SecureClient:
-    def __init__(self, host: str, port: int, fingerprint: str, name: str):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        fingerprint: str,
+        name: str,
+        tls_hostname: Optional[str] = None,
+        tls_cafile: Optional[str] = None,
+        tls_context: Optional[ssl.SSLContext] = None,
+    ):
         self.host = host
         self.port = port
         self.expected_fingerprint = fingerprint.lower().replace(":", "").strip()
         self.name = name
+        self.tls_hostname = _resolve_tls_hostname(host, tls_hostname)
+        self.tls_context = (
+            tls_context
+            if tls_context is not None
+            else tls_config.create_client_tls_context(cafile=tls_cafile)
+        )
         self.client_id = uuid.uuid4().bytes
         self.private_key, self.public_key = crypto_utils.generate_x25519_keypair()
         self.salt_srv: Optional[bytes] = None
@@ -98,8 +123,27 @@ class SecureClient:
 
     async def connect(self) -> None:
         self.reader, self.writer = await asyncio.open_connection(
-            self.host, self.port, limit=protocol.MAX_FRAME + 4
+            self.host,
+            self.port,
+            ssl=self.tls_context,
+            server_hostname=self.tls_hostname,
+            limit=protocol.MAX_FRAME + 4,
         )
+        ssl_obj = self.writer.get_extra_info("ssl_object")
+        if ssl_obj is None or ssl_obj.version() != "TLSv1.3":
+            self.writer.close()
+            try:
+                await self.writer.wait_closed()
+            except Exception:
+                pass
+            raise ssl.SSLError("A conexão não negociou TLS 1.3.")
+
+        logging.info(
+            "Túnel TLS autenticado com %s (%s)",
+            self.tls_hostname,
+            tls_config.get_tls_summary(self.writer),
+        )
+
         hello_body = protocol.pack_client_hello(self.client_id, self.public_key)
         await protocol.send_frame(self.writer, hello_body)
 
@@ -388,15 +432,36 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=PORT_DEFAULT)
     parser.add_argument("--name", default="Cliente")
     parser.add_argument("--fingerprint", default=SERVER_FINGERPRINT)
+    parser.add_argument(
+        "--tls-hostname",
+        default=None,
+        help="Hostname esperado no certificado TLS (padrão: mesmo de --host)",
+    )
+    parser.add_argument(
+        "--tls-cafile",
+        default=None,
+        help="Arquivo PEM opcional de AC confiável (padrão: ACs do sistema)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
-    client = SecureClient(args.host, args.port, args.fingerprint, args.name)
+    client = SecureClient(
+        args.host,
+        args.port,
+        args.fingerprint,
+        args.name,
+        tls_hostname=args.tls_hostname,
+        tls_cafile=args.tls_cafile,
+    )
     try:
         asyncio.run(client.run())
+    except ssl.SSLCertVerificationError as exc:
+        logging.error("Falha na verificação do certificado TLS (Let's Encrypt/hostname): %s", exc)
+    except ssl.SSLError as exc:
+        logging.error("Erro no canal TLS 1.3: %s", exc)
     except (ConnectionError, protocol.ConnectionClosed) as exc:
         logging.error("Conexão encerrada: %s", exc)
     except KeyboardInterrupt:

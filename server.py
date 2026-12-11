@@ -8,6 +8,8 @@ import argparse
 import asyncio
 import logging
 import signal
+import socket
+import ssl
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +20,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 import protocol
+import tls_config
 
 
 HOST_DEFAULT = "127.0.0.1"
@@ -34,9 +37,21 @@ class ClientSession:
 
 
 class SecureRelayServer:
-    def __init__(self, cert_path: str, key_path: str):
+    def __init__(
+        self,
+        cert_path: str,
+        key_path: str,
+        tls_cert_path: str = tls_config.DEFAULT_TLS_CERT,
+        tls_key_path: str = tls_config.DEFAULT_TLS_KEY,
+        tls_context: Optional[ssl.SSLContext] = None,
+    ):
         self.cert_path = Path(cert_path)
         self.key_path = Path(key_path)
+        self.tls_context = (
+            tls_context
+            if tls_context is not None
+            else tls_config.create_server_tls_context(tls_cert_path, tls_key_path)
+        )
         self.sessions: Dict[bytes, ClientSession] = {}
         self.lock = asyncio.Lock()
 
@@ -282,6 +297,28 @@ class SecureRelayServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         peername = writer.get_extra_info("peername")
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
+
+        ssl_obj = writer.get_extra_info("ssl_object")
+        if ssl_obj is None or ssl_obj.version() != "TLSv1.3":
+            logging.warning("Conexão sem TLS 1.3 rejeitada de %s", peername)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
+        logging.info(
+            "Túnel TLS estabelecido com %s (%s)",
+            peername,
+            tls_config.get_tls_summary(writer),
+        )
         session: Optional[ClientSession] = None
 
         try:
@@ -309,7 +346,7 @@ class SecureRelayServer:
                     exc.code if isinstance(exc.code, protocol.ErrorCode)
                     else protocol.ErrorCode.FRAMING_INVALID,
                 )
-        except (ConnectionError, asyncio.CancelledError):
+        except (ssl.SSLError, ConnectionError, asyncio.CancelledError):
             pass
         except Exception:
             logging.exception("Erro inesperado ao atender conexão %s", peername)
@@ -323,14 +360,16 @@ class SecureRelayServer:
                 pass
 
     async def start(self, host: str, port: int) -> None:
+        tls_config.install_tls_error_handler(asyncio.get_running_loop())
         server = await asyncio.start_server(
             self.handle_client,
             host,
             port,
+            ssl=self.tls_context,
             limit=protocol.MAX_FRAME + 4,
         )
         addresses = ", ".join(str(sock.getsockname()) for sock in server.sockets or [])
-        logging.info("Servidor relay ouvindo em %s", addresses)
+        logging.info("Servidor relay TLS 1.3 ouvindo em %s", addresses)
         async with server:
             await server.serve_forever()
 
@@ -343,6 +382,16 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=PORT_DEFAULT)
     parser.add_argument("--cert", default="certs/server.crt")
     parser.add_argument("--key", default="certs/server.key")
+    parser.add_argument(
+        "--tls-cert",
+        default=tls_config.DEFAULT_TLS_CERT,
+        help="Certificado TLS X.509 fullchain PEM (Let's Encrypt)",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=tls_config.DEFAULT_TLS_KEY,
+        help="Chave privada TLS PEM correspondente ao certificado",
+    )
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
 
@@ -351,7 +400,12 @@ def main() -> None:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
 
-    relay = SecureRelayServer(args.cert, args.key)
+    relay = SecureRelayServer(
+        args.cert,
+        args.key,
+        tls_cert_path=args.tls_cert,
+        tls_key_path=args.tls_key,
+    )
     try:
         asyncio.run(relay.start(args.host, args.port))
     except KeyboardInterrupt:

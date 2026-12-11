@@ -4,6 +4,7 @@ import struct
 import unittest
 
 import protocol
+import tls_config
 
 
 HOST = "127.0.0.1"
@@ -19,7 +20,13 @@ class TestFramingInvalid(unittest.IsolatedAsyncioTestCase):
         await self.check_invalid_frame(protocol.MAX_FRAME + 1)
 
     async def check_invalid_frame(self, frame_size):
-        reader, writer = await asyncio.open_connection(HOST, PORT)
+        tls_ctx = tls_config.create_client_tls_context()
+        reader, writer = await asyncio.open_connection(
+            HOST,
+            PORT,
+            ssl=tls_ctx,
+            server_hostname=tls_config.DEFAULT_TLS_HOSTNAME,
+        )
 
         try:
             # Envia somente o cabeçalho com tamanho inválido.

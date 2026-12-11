@@ -1,3 +1,11 @@
+# Sistema de Mensageria Segura Multi-Cliente (E2E + TLS 1.3)
+
+**Autores:**
+- **Paulo Victor** - 557331
+- **Michel Barbosa** - 567604
+
+---
+
 # PROTOCOLO
 
 Tudo big-endian. O código está em `protocol.py` e não deve ser alterado sem avisar o outro.

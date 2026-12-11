@@ -1,0 +1,24 @@
+# Ambientes virtuais e cache Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Certificados TLS, chaves privadas e credenciais (NUNCA versionar)
+tls_certs/
+tls_export/
+duckdns.ini
+*.ini
+*.pem
+*privkey*.pem
+*.key
+.env
+.env.*
+*client_secret*.json
+token*.json
+
+# Arquivos locais de trabalho/enunciados
+trabalho-pratico-4.html
+demo_packet.bin
